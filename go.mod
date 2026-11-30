@@ -6,7 +6,7 @@ require (
 	chameth.com/x v0.0.6
 	code.dny.dev/ssrf v0.3.0
 	github.com/bits-and-blooms/bloom/v3 v3.7.1
-	github.com/blevesearch/vellum v1.2.0
+	github.com/blevesearch/vellum v1.2.1
 	github.com/bwmarrin/discordgo v0.29.0
 	github.com/csmith/cryptography v1.1.0
 	github.com/csmith/envflag/v2 v2.0.0
