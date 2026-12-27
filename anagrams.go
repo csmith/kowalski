@@ -1,6 +1,7 @@
 package kowalski
 
 import (
+	"bytes"
 	"context"
 	"slices"
 	"sort"
@@ -9,18 +10,6 @@ import (
 
 // Anagram finds all single-word anagrams of the given word, expanding '?' as a single wildcard character
 func Anagram(ctx context.Context, checker *SpellChecker, word string) ([]string, error) {
-	return anagram(ctx, checker, word, false, 0)
-}
-
-// MultiAnagram finds all single- and multi-word anagrams of the given word, expanding '?' as a single wildcard
-// character. To avoid duplicates, words are sorted lexicographically (i.e., "a ball" will be returned and "ball a"
-// will not).
-func MultiAnagram(ctx context.Context, checker *SpellChecker, word string) ([]string, error) {
-	// TODO: Allow configuring of the min length
-	return anagram(ctx, checker, word, true, 2)
-}
-
-func anagram(ctx context.Context, checker *SpellChecker, word string, multiWord bool, minLength int) ([]string, error) {
 	var (
 		res        []string
 		swapBefore = len(word)
@@ -33,7 +22,7 @@ func anagram(ctx context.Context, checker *SpellChecker, word string, multiWord 
 	}(word)
 
 	for w := []byte(sortedWord); w != nil; w = permute(w, swapBefore+1) {
-		matches, count, err := findMatch(ctx, checker, string(w), multiWord, minLength)
+		matches, count, err := findMatch(ctx, checker, string(w), false, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -49,39 +38,108 @@ func anagram(ctx context.Context, checker *SpellChecker, word string, multiWord 
 		}
 	}
 
-	if multiWord {
-		res = onlyAscendingWords(res)
-	}
-
 	sort.Strings(res)
 	return slices.Compact(res), nil
 }
 
-// onlyAscendingWords returns a slice that contains all the entries from input that meet the following criteria:
-// * the entry is a single word
-// * the entry is multiple-space separated words in increasing lexicographical order
-func onlyAscendingWords(input []string) []string {
-	var filtered []string
-	for i := range input {
-		parts := strings.Split(input[i], " ")
-		if len(parts) > 1 {
-			last := parts[0]
-			valid := true
-			for _, p := range parts[1:] {
-				if strings.Compare(last, p) == 1 {
-					valid = false
-					break
-				}
-				last = p
-			}
-			if valid {
-				filtered = append(filtered, input[i])
-			}
-		} else {
-			filtered = append(filtered, input[i])
+// MultiAnagram finds all single- and multi-word anagrams of the given word, expanding '?' as a single wildcard
+// character. Words of at least two letters are returned in lexicographic order, e.g. "bar foo" but not "foo bar".
+func MultiAnagram(ctx context.Context, checker *SpellChecker, word string) ([]string, error) {
+	word = strings.ToLower(word)
+	s := multiAnagramSearch{checker: checker}
+	for i := range len(word) {
+		s.counts[word[i]]++
+	}
+	if s.counts['?'] > 0 {
+		s.wildcardCandidates = make([]int, len(word))
+	}
+
+	// Visit each possible letter once, in lexical order.
+	for c, count := range s.counts {
+		wildcard := s.counts['?'] > 0 && c >= 'a' && c <= 'z'
+		if c != '?' && (count > 0 || wildcard) {
+			s.letters = append(s.letters, byte(c))
 		}
 	}
-	return filtered
+
+	phrase := make([]byte, 0, len(word)+len(word)/minAnagramWordLength)
+	if err := s.search(ctx, phrase, 0, len(word), nil); err != nil {
+		return nil, err
+	}
+	return s.matches, nil
+}
+
+// TODO: Allow configuring the minimum length.
+const minAnagramWordLength = 2
+
+type multiAnagramSearch struct {
+	checker            *SpellChecker
+	counts             [256]int
+	letters            []byte
+	wildcardCandidates []int
+	matches            []string
+}
+
+// search extends the word at phrase[start:] using the remaining letters. Only
+// completed matches need a copy of the shared phrase buffer.
+func (s *multiAnagramSearch) search(ctx context.Context, phrase []byte, start, remaining int, previous []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	word := phrase[start:]
+	if len(word) >= minAnagramWordLength && bytes.Compare(word, previous) >= 0 && s.checker.Valid(string(word)) {
+		if remaining == 0 {
+			if len(s.matches) >= maxCandidates {
+				return ErrTooManyCandidates
+			}
+			s.matches = append(s.matches, string(phrase))
+		} else if remaining >= minAnagramWordLength {
+			// A space sorts before a letter, so try a word break before extending the word.
+			if err := s.search(ctx, append(phrase, ' '), len(phrase)+1, remaining, word); err != nil {
+				return err
+			}
+		}
+	}
+	if remaining == 0 {
+		return nil
+	}
+
+	for _, letter := range s.letters {
+		// Spending a literal before a wildcard gives each spelling just one path.
+		tile := letter
+		if s.counts[tile] == 0 {
+			if s.counts['?'] == 0 || letter < 'a' || letter > 'z' {
+				continue
+			}
+			tile = '?'
+		}
+
+		next := append(phrase, letter)
+		prefix := next[start:]
+		// A shorter prefix of the previous word can still grow past it.
+		if bytes.Compare(prefix, previous) < 0 && !bytes.HasPrefix(previous, prefix) {
+			continue
+		}
+		if !s.checker.Prefix(string(prefix)) {
+			continue
+		}
+
+		// Bound wildcard expansion at each depth even when no phrase can finish.
+		if tile == '?' {
+			s.wildcardCandidates[remaining-1]++
+			if s.wildcardCandidates[remaining-1] > maxCandidates {
+				return ErrTooManyCandidates
+			}
+		}
+
+		s.counts[tile]--
+		if err := s.search(ctx, next, start, remaining-1, previous); err != nil {
+			return err
+		}
+		s.counts[tile]++
+	}
+	return nil
 }
 
 // permute returns the next permutation of the given input, in lexicographical order.

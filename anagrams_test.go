@@ -2,11 +2,14 @@ package kowalski
 
 import (
 	"context"
+	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestAnagrams(t *testing.T) {
@@ -57,15 +60,36 @@ func TestMultiAnagrams(t *testing.T) {
 		{"two words", "bfaozo", []string{"baz foo"}},
 		{"two words with wildcards", "bfao?o", []string{"bar foo", "baz foo"}},
 		{"three words", "barbazfoo", []string{"bar baz foo"}},
+		{"repeated word", "FOOfoo", []string{"foo foo"}},
+		{"wildcard and matching literals", "fo?foo", []string{"foo foo"}},
+		{"no match", "xyz", nil},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got, _ := MultiAnagram(context.Background(), testChecker, tt.query); !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("Anagram() = %v, want %v", got, tt.want)
-			}
+			got, err := MultiAnagram(context.Background(), testChecker, tt.query)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestMultiAnagram_wordBoundaries(t *testing.T) {
+	checker, err := CreateSpellChecker(strings.NewReader("a\naa\naaa\naaaa\n"), 10)
+	require.NoError(t, err)
+
+	got, err := MultiAnagram(context.Background(), checker, "aaaaaa")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"aa aa aa", "aa aaaa", "aaa aaa"}, got)
+}
+
+func TestMultiAnagram_cancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	got, err := MultiAnagram(ctx, testChecker, "barbazfoo")
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, got)
 }
 
 func TestMultiAnagram_tooManyCandidates(t *testing.T) {
@@ -74,6 +98,33 @@ func TestMultiAnagram_tooManyCandidates(t *testing.T) {
 
 	_, err := MultiAnagram(ctx, allTwoLetterWordsChecker(t), "??????")
 	assert.ErrorIs(t, err, ErrTooManyCandidates)
+}
+
+func TestMultiAnagram_tooManyPrefixes(t *testing.T) {
+	// An odd number of letters can't be split into two-letter words.
+	// The limit must still apply before any complete matches are found.
+	got, err := MultiAnagram(t.Context(), allTwoLetterWordsChecker(t), "???????")
+	assert.ErrorIs(t, err, ErrTooManyCandidates)
+	assert.Nil(t, got)
+}
+
+func BenchmarkMultiAnagram(b *testing.B) {
+	f, err := os.Open("models/enable.wl")
+	require.NoError(b, err)
+	defer f.Close()
+	checker, err := LoadSpellChecker(f)
+	require.NoError(b, err)
+
+	for _, word := range []string{"triangle", "listen?", "railsafety"} {
+		b.Run(word, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := MultiAnagram(context.Background(), checker, word); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 func TestPermute(t *testing.T) {
